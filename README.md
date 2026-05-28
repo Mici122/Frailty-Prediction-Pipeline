@@ -4,7 +4,8 @@ Predicting physical frailty in adults aged 20–65 using NHANES data and XGBoost
 Master 1 Big Data & IA — JUNIA ISEN
 
 
- Project Overview
+Project Overview:
+
 The project is an end-to-end machine learning pipeline built on the NHANES 2021–2023 survey dataset. It processes 347 variables from a national health cohort to classify individuals into three frailty categories — Robust, Pre-frail, and Frail — and identifies the key risk factors driving each transition using SHAP values.
 The pipeline covers every stage of a real-world data science project: raw data ingestion, quality assessment, cleaning, feature engineering, statistical analysis, predictive modeling, and interpretability.
 
