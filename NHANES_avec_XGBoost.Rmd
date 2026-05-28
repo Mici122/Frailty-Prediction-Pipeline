@@ -1,0 +1,1702 @@
+---
+title: "Projet TEMPORORME — Pipeline Exhaustif 347 Variables | Cohorte 20-65 ans"
+author: "Damia, Micipssa, Rayan, Titouan, Maksim & Juliette | Master 1 Big Data & IA"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 4
+    toc_float: true
+    df_print: paged
+    number_sections: true
+    theme: flatly
+    highlight: tango
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+# ============================================================
+#  CONFIGURATION GLOBALE
+# ============================================================
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width  = 10,
+  fig.height = 6,
+  fig.align  = "center",
+  dpi = 130
+)
+```
+
+---
+
+# Imports et Configuration
+
+```{r imports}
+# ============================================================
+#  BLOC UNIQUE D'IMPORTS — toutes les librairies nécessaires
+# ============================================================
+
+pkgs <- c(
+  # Tidyverse core
+  "tidyverse",
+  # Tableaux HTML
+  "kableExtra",
+  # Composition de graphiques
+  "patchwork",
+  # Thèmes ggplot
+  "ggthemes",
+  # Visualisation données manquantes
+  "naniar",
+  # Machine learning
+  "randomForest",
+  # Information mutuelle
+  "infotheo",
+  # Export Excel
+  "writexl",
+  # Encodage de variables / dummies
+  "fastDummies",
+  # Imputation avancée
+  "mice",
+  # Corrélations étendues
+  "corrr",
+  # Statistiques descriptives enrichies
+  "skimr",
+  # Conversion heures -> minutes
+  "lubridate"
+)
+
+invisible(lapply(pkgs, function(p) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+  library(p, character.only = TRUE)
+}))
+
+# ── Palette et thème unifiés TEMPORORME ───────────────────
+pal         <- c("#2ecc71", "#f39c12", "#e74c3c")
+pal_sexe    <- c("Homme" = "cyan3", "Femme" = "violet")
+pal_fragile <- c("Robuste" = "#2ecc71", "Pré-fragile" = "#f39c12", "Fragile" = "#e74c3c")
+
+theme_clean <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title    = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5, color = "grey50"),
+    panel.grid.minor = element_blank()
+  )
+
+cat("✓ Tous les packages chargés avec succès\n")
+```
+
+---
+
+# Chargement du Dataset Brut (347 colonnes)
+
+```{r chargement}
+# ============================================================
+#  CHARGEMENT : lecture intégrale, tout en character
+#  pour éviter toute perte d'information lors de la conversion.
+# ============================================================
+
+chemin <- "NHANES_Export_Complet_20_65.csv"
+
+
+
+df_brut <- read_csv(chemin,
+                    col_types  = cols(.default = "c"),
+                    show_col_types = FALSE)
+
+cat(sprintf("Dimensions brutes : %d lignes x %d colonnes\n",
+            nrow(df_brut), ncol(df_brut)))
+```
+
+---
+
+# Analyse Initiale de la Qualité des Données
+
+## Taux de données manquantes par colonne
+
+```{r analyse_missing_initial}
+# ── Calcul du taux de NA par colonne ──────────────────────
+missing_tbl <- tibble(
+  Variable   = colnames(df_brut),
+  N_NA       = sapply(df_brut, function(x) sum(is.na(x))),
+  N_Total    = nrow(df_brut),
+  Pct_NA     = round(100 * N_NA / N_Total, 1)
+) %>%
+  arrange(desc(Pct_NA)) %>%
+  mutate(
+    Statut = case_when(
+      Pct_NA > 60  ~ "SUPPRESSION (>60%)",
+      Pct_NA > 20  ~ "IMPUTATION REQUISE (20-60%)",
+      Pct_NA > 5   ~ "IMPUTATION LÉGÈRE (5-20%)",
+      TRUE         ~ "OK (<5%)"
+    )
+  )
+
+cat("Résumé des taux de données manquantes :\n")
+missing_tbl %>%
+  count(Statut) %>%
+  rename(`Nb colonnes` = n) %>%
+  kbl(caption = "Répartition des colonnes par niveau de données manquantes") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+```
+
+## Visualisation globale des manquants
+
+```{r plot_missing_global, fig.height=5}
+missing_tbl %>%
+  mutate(
+    Couleur = case_when(
+      Pct_NA > 60  ~ "#c0392b",
+      Pct_NA > 20  ~ "#e67e22",
+      Pct_NA > 5   ~ "#f1c40f",
+      TRUE         ~ "#2ecc71"
+    )
+  ) %>%
+  ggplot(aes(x = Pct_NA, fill = Couleur)) +
+  geom_histogram(binwidth = 5, color = "white", alpha = 0.85) +
+  scale_fill_identity() +
+  geom_vline(xintercept = c(5, 20, 60),
+             linetype = "dashed", color = "grey30", linewidth = 0.8) +
+  annotate("text", x = c(5, 20, 60), y = Inf,
+           label = c("5%", "20%", "60%"),
+           vjust = 1.5, hjust = -0.1, size = 3.5, color = "grey30") +
+  labs(title = "Distribution du Taux de Données Manquantes (347 colonnes)",
+       subtitle = "Vert <5% | Jaune 5-20% | Orange 20-60% | Rouge >60% (supprimées)",
+       x = "% NA", y = "Nombre de variables") +
+  theme_clean
+```
+
+---
+
+# Pipeline de Nettoyage Exhaustif
+
+## Étape 1 — Suppression des colonnes trop lacunaires (>60% NA)
+
+```{r etape1_drop_cols}
+# ============================================================
+#  RÈGLE : une colonne avec >60% de NA ne peut pas être
+#  imputée de façon fiable sans introduire un biais massif.
+#  On la supprime avant tout traitement.
+# ============================================================
+
+cols_a_supprimer <- missing_tbl %>%
+  filter(Pct_NA > 60) %>%
+  pull(Variable)
+
+df_work <- df_brut %>% select(-all_of(cols_a_supprimer))
+
+cat(sprintf("Colonnes supprimées (>60%% NA) : %d\n", length(cols_a_supprimer)))
+cat(sprintf("Colonnes conservées            : %d\n", ncol(df_work)))
+cat(sprintf("Participants                   : %d\n", nrow(df_work)))
+```
+
+## Étape 2 — Conversion et typage automatique
+
+```{r etape2_typage}
+# ============================================================
+#  STRATÉGIE DE TYPAGE :
+#  1. Colonnes à convertir numériquement en priorité (identifiées
+#     comme >70% de valeurs convertibles en numeric).
+#  2. Les colonnes SLQ300/310/320/330 = heures au format HH:MM
+#     → converties en minutes depuis minuit.
+#  3. Colonnes Yes/No/Borderline/Don't know → encodage binaire.
+#  4. Colonnes catégorielles restantes → factor.
+# ============================================================
+
+# ── 2a. Fonction de détection numérique ───────────────────
+is_mostly_numeric <- function(x, seuil = 0.70) {
+  vals <- na.omit(x)
+  if (length(vals) == 0) return(FALSE)
+  mean(!is.na(suppressWarnings(as.numeric(vals)))) >= seuil
+}
+
+# ── 2b. Codes NHANES à remplacer par NA (toutes colonnes num) ──
+nhanes_na_codes <- c("7777", "9999", "77777", "99999",
+                     ".", "NA", "Don't know", "Refused", "")
+
+# ── 2c. Initialisation du dataframe de travail typé ───────
+df_typed <- df_work
+
+# Remplacement universel des codes NA textuels
+df_typed <- df_typed %>%
+  mutate(across(everything(), ~ if_else(.x %in% nhanes_na_codes, NA_character_, .x)))
+
+# ── 2d. Conversion des colonnes numériques ─────────────────
+cols_numeriques <- names(df_typed)[sapply(df_typed, is_mostly_numeric)]
+# On exclut SEQN (identifiant) et les colonnes horaires
+cols_horaires   <- c("SLQ300", "SLQ310", "SLQ320", "SLQ330")
+cols_numeriques <- setdiff(cols_numeriques, c("SEQN", cols_horaires))
+
+df_typed <- df_typed %>%
+  mutate(across(all_of(cols_numeriques), ~ suppressWarnings(as.numeric(.x))))
+
+# ── 2e. Conversion des colonnes horaires (HH:MM → minutes) ─
+convertir_hhmm_minutes <- function(x) {
+  sapply(x, function(v) {
+    if (is.na(v)) return(NA_real_)
+    parts <- suppressWarnings(str_split(v, ":", simplify = TRUE))
+    if (ncol(parts) < 2) return(NA_real_)
+    h <- as.numeric(parts[1, 1])
+    m <- as.numeric(parts[1, 2])
+    if (is.na(h) | is.na(m)) return(NA_real_)
+    h * 60 + m
+  }, USE.NAMES = FALSE)
+}
+
+for (hcol in intersect(cols_horaires, colnames(df_typed))) {
+  df_typed[[hcol]] <- convertir_hhmm_minutes(df_typed[[hcol]])
+}
+
+cat(sprintf("Colonnes converties en numérique : %d\n", length(cols_numeriques)))
+cat(sprintf("Colonnes horaires converties     : %d\n",
+            length(intersect(cols_horaires, colnames(df_typed)))))
+```
+
+## Étape 3 — Encodage des variables catégorielles binaires (Yes/No)
+
+```{r etape3_binaire}
+# ============================================================
+#  Les colonnes restantes en character sont parcourues :
+#  - Si les valeurs uniques ⊆ {Yes, No, Borderline} → encodage 0/1
+#    (Borderline = 1 pour les conditions médicales : prédiabète, etc.)
+#  - Sinon → facteur R
+# ============================================================
+
+cols_restantes_char <- names(df_typed)[sapply(df_typed, is.character)]
+
+# Ensemble de valeurs "positives" et "négatives"
+vals_positives  <- c("Yes", "Borderline")
+vals_negatives  <- c("No")
+vals_yn_total   <- c(vals_positives, vals_negatives)
+
+cols_binaires <- c()
+cols_factor   <- c()
+
+for (col in cols_restantes_char) {
+  vals_uniques <- na.omit(unique(df_typed[[col]]))
+  if (all(vals_uniques %in% vals_yn_total)) {
+    df_typed[[col]] <- if_else(df_typed[[col]] %in% vals_positives, 1L,
+                       if_else(df_typed[[col]] %in% vals_negatives, 0L,
+                               NA_integer_))
+    cols_binaires <- c(cols_binaires, col)
+  } else {
+    df_typed[[col]] <- factor(df_typed[[col]])
+    cols_factor <- c(cols_factor, col)
+  }
+}
+
+cat(sprintf("Colonnes binaires encodées (0/1) : %d\n", length(cols_binaires)))
+cat(sprintf("Colonnes converties en factor    : %d\n", length(cols_factor)))
+```
+
+## Étape 4 — Filtrage de la plage d'âge 20-65 ans
+
+```{r etape4_age}
+df_typed <- df_typed %>%
+  mutate(SEQN     = as.integer(SEQN),
+         RIDAGEYR = as.numeric(RIDAGEYR)) %>%
+  filter(RIDAGEYR >= 20, RIDAGEYR <= 65)
+
+cat(sprintf("Participants dans la tranche 20-65 ans : %d\n", nrow(df_typed)))
+```
+
+## Étape 5 — Traitement des outliers (variables numériques continues)
+
+```{r etape5_outliers}
+# ============================================================
+#  MÉTHODE : Winsorisation au percentile 1%-99%.
+#  On ne supprime pas les outliers (perte d'information),
+#  on les plafonne à la frontière du percentile extrême.
+#  Exception : SEQN, poids de sondage (WTINT2YR, WTMEC2YR),
+#  variables de strate (SDMVSTRA, SDMVPSU) → pas de winsorisation.
+# ============================================================
+
+cols_no_winsor <- c("SEQN", "WTINT2YR", "WTMEC2YR",
+                    "SDMVSTRA", "SDMVPSU", "RIDAGEYR")
+
+winsorisar <- function(x, low = 0.01, high = 0.99) {
+  q <- quantile(x, probs = c(low, high), na.rm = TRUE)
+  pmax(pmin(x, q[2]), q[1])
+}
+
+cols_num_winsor <- setdiff(
+  names(df_typed)[sapply(df_typed, is.numeric)],
+  cols_no_winsor
+)
+
+df_typed <- df_typed %>%
+  mutate(across(all_of(cols_num_winsor), winsorisar))
+
+cat(sprintf("Winsorisation appliquée sur %d colonnes numériques\n",
+            length(cols_num_winsor)))
+```
+
+## Étape 6 — Imputation des données manquantes
+
+```{r etape6_imputation}
+# ============================================================
+#  STRATÉGIE D'IMPUTATION PAR TYPE :
+#
+#  Colonnes numériques (≤ 60% NA) → médiane (robuste aux outliers)
+#  Colonnes binaires  (≤ 60% NA) → mode (valeur la plus fréquente)
+#  Colonnes factor    (≤ 60% NA) → mode
+#
+#  Note : les colonnes avec encore >60% NA (si subsistantes après
+#  étape 1) sont également supprimées ici par sécurité.
+# ============================================================
+
+mode_val <- function(x) {
+  tbl <- sort(table(x, useNA = "no"), decreasing = TRUE)
+  if (length(tbl) == 0) return(NA)
+  names(tbl)[1]
+}
+
+# Séparation par type
+cols_num_imp <- names(df_typed)[sapply(df_typed, is.numeric) &
+                                 !names(df_typed) %in% cols_no_winsor]
+cols_int_imp <- names(df_typed)[sapply(df_typed, is.integer)]
+cols_fct_imp <- names(df_typed)[sapply(df_typed, is.factor)]
+
+# Imputation numérique par médiane
+df_imputed <- df_typed %>%
+  mutate(across(all_of(cols_num_imp),
+                ~ if_else(is.na(.x), median(.x, na.rm = TRUE), .x)))
+
+# Imputation entiers (binaires) par mode
+df_imputed <- df_imputed %>%
+  mutate(across(all_of(cols_int_imp), function(col) {
+    m <- as.integer(mode_val(col))
+    if_else(is.na(col), m, col)
+  }))
+
+# Imputation factors par mode
+df_imputed <- df_imputed %>%
+  mutate(across(all_of(cols_fct_imp), function(col) {
+    m <- mode_val(as.character(col))
+    fct_col <- as.character(col)
+    fct_col[is.na(fct_col)] <- m
+    factor(fct_col, levels = levels(col))
+  }))
+
+# Vérification résiduelle
+na_residuels <- sum(is.na(df_imputed %>% select(-SEQN)))
+cat(sprintf("NA résiduels après imputation (hors SEQN) : %d\n", na_residuels))
+cat(sprintf("Dimensions après pipeline complet : %d x %d\n",
+            nrow(df_imputed), ncol(df_imputed)))
+```
+
+---
+
+# Construction des Variables Cliniques Enrichies
+
+## Variables démographiques et anthropométriques
+
+```{r variables_cliniques}
+# ============================================================
+#  Recodage des variables clés en facteurs français + IMC
+# ============================================================
+
+df_clean <- df_imputed %>%
+  mutate(
+
+    # ── Sexe ──────────────────────────────────────────────
+    Sexe = factor(
+      case_when(
+        as.character(RIAGENDR) == "Male"   ~ "Homme",
+        as.character(RIAGENDR) == "Female" ~ "Femme",
+        TRUE                               ~ NA_character_
+      ), levels = c("Homme", "Femme")
+    ),
+
+    # ── Ethnie ────────────────────────────────────────────
+    Ethnie = factor(case_when(
+      as.character(RIDRETH3) == "Non-Hispanic White"                  ~ "NH Blanc",
+      as.character(RIDRETH3) == "Non-Hispanic Black"                  ~ "NH Noir",
+      as.character(RIDRETH3) == "Mexican American"                    ~ "Mexicain-Am.",
+      as.character(RIDRETH3) == "Other Hispanic"                      ~ "Autre Hispanique",
+      as.character(RIDRETH3) == "Non-Hispanic Asian"                  ~ "NH Asiatique",
+      as.character(RIDRETH3) == "Other Race - Including Multi-Racial" ~ "Autre/Mixte",
+      TRUE                                                            ~ NA_character_
+    )),
+
+    # ── Éducation (ordonnée) ──────────────────────────────
+    Education = factor(
+      case_when(
+        as.character(DMDEDUC2) == "Less than 9th grade"                               ~ "< 9e année",
+        as.character(DMDEDUC2) == "9-11th grade (Includes 12th grade with no diploma)"~ "9-11e année",
+        as.character(DMDEDUC2) == "High school graduate/GED or equivalent"            ~ "Lycée",
+        as.character(DMDEDUC2) == "Some college or AA degree"                         ~ "Université partielle",
+        as.character(DMDEDUC2) == "College graduate or above"                         ~ "Diplômé université",
+        TRUE                                                                          ~ NA_character_
+      ),
+      levels = c("< 9e année","9-11e année","Lycée",
+                 "Université partielle","Diplômé université"),
+      ordered = TRUE
+    ),
+
+    # ── Statut marital ────────────────────────────────────
+    Statut_Marital = factor(case_when(
+      str_detect(as.character(DMDMARTZ), "Married|Living with partner") ~ "En couple",
+      str_detect(as.character(DMDMARTZ), "Widowed")                     ~ "Veuf/ve",
+      str_detect(as.character(DMDMARTZ), "Divorced")                    ~ "Divorcé(e)",
+      str_detect(as.character(DMDMARTZ), "Separated")                   ~ "Séparé(e)",
+      str_detect(as.character(DMDMARTZ), "Never married")               ~ "Célibataire",
+      TRUE                                                              ~ NA_character_
+    )),
+
+    # ── Revenu ratio ──────────────────────────────────────
+    Revenu_ratio = INDFMPIR,
+    Cat_Revenu = factor(case_when(
+      Revenu_ratio < 1   ~ "Pauvreté (<1x)",
+      Revenu_ratio < 2   ~ "Bas (1-2x)",
+      Revenu_ratio < 4   ~ "Moyen (2-4x)",
+      !is.na(Revenu_ratio) ~ "Aisé (>4x)",
+      TRUE               ~ NA_character_
+    ), levels = c("Pauvreté (<1x)","Bas (1-2x)","Moyen (2-4x)","Aisé (>4x)"),
+    ordered = TRUE),
+
+    # ── Anthropométrie & IMC ──────────────────────────────
+    Taille_pouces = if_else(WHD010 < 48 | WHD010 > 84, NA_real_, WHD010),
+    Poids_livres  = if_else(WHD020 < 50 | WHD020 > 500, NA_real_, WHD020),
+    Taille_cm     = Taille_pouces * 2.54,
+    Poids_kg      = Poids_livres  * 0.4536,
+    IMC           = round(Poids_kg / (Taille_cm / 100)^2, 1),
+    IMC           = if_else(IMC < 12 | IMC > 80, NA_real_, IMC),
+    Cat_IMC       = factor(case_when(
+      IMC < 18.5             ~ "Sous-poids",
+      IMC < 25               ~ "Poids normal",
+      IMC < 30               ~ "Surpoids",
+      !is.na(IMC)            ~ "Obèse",
+      TRUE                   ~ NA_character_
+    ), levels = c("Sous-poids","Poids normal","Surpoids","Obèse"), ordered = TRUE),
+
+    # ── Sédentarité ───────────────────────────────────────
+    Minutes_Assis   = if_else(PAD680 > 1440, NA_real_, PAD680),
+    Flag_Sedentaire = as.integer(!is.na(Minutes_Assis) & Minutes_Assis > 480),
+
+    # ── Sommeil ───────────────────────────────────────────
+    Sommeil_Semaine     = if_else(SLD012 < 0 | SLD012 > 24, NA_real_, SLD012),
+    Sommeil_WE          = if_else(SLD013 < 0 | SLD013 > 24, NA_real_, SLD013),
+    Sommeil_Moy         = round((Sommeil_Semaine + Sommeil_WE) / 2, 1),
+    Flag_Manque_Sommeil = as.integer(!is.na(Sommeil_Semaine) & Sommeil_Semaine < 7),
+
+    # ── Tranche d'âge ─────────────────────────────────────
+    Tranche_Age = cut(RIDAGEYR,
+                      breaks = c(20, 30, 50, 66),
+                      labels = c("20-29","30-49","50-65"),
+                      right  = FALSE)
+  )
+
+cat(sprintf("Variables cliniques créées. Dataset : %d x %d\n",
+            nrow(df_clean), ncol(df_clean)))
+```
+
+## Score PHQ-9 et comorbidités
+
+```{r phq9_comorbidites}
+# ── PHQ-9 ─────────────────────────────────────────────────
+recode_phq <- function(x) {
+  case_when(
+    x == "Not at all"              ~ 0L,
+    x == "Several days"            ~ 1L,
+    x == "More than half the days" ~ 2L,
+    x == "Nearly every day"        ~ 3L,
+    TRUE                           ~ NA_integer_
+  )
+}
+
+phq9_items     <- paste0("DPQ0", c("10","20","30","40","50","60","70","80","90"))
+phq9_items_num <- paste0(phq9_items, "_num")
+
+df_clean <- df_clean %>%
+  mutate(across(all_of(phq9_items),
+                ~ recode_phq(as.character(.x)),
+                .names = "{.col}_num")) %>%
+  mutate(
+    Score_Depression = rowSums(across(all_of(phq9_items_num)), na.rm = FALSE),
+    Cat_Depression   = factor(case_when(
+      Score_Depression <= 4  ~ "Minimal (0-4)",
+      Score_Depression <= 9  ~ "Léger (5-9)",
+      Score_Depression <= 14 ~ "Modéré (10-14)",
+      Score_Depression >= 15 ~ "Sévère (15+)",
+      TRUE                   ~ NA_character_
+    ), levels = c("Minimal (0-4)","Léger (5-9)","Modéré (10-14)","Sévère (15+)"),
+    ordered = TRUE),
+    Flag_Fatigue = if_else(!is.na(DPQ050_num) & DPQ050_num >= 2, 1L, 0L)
+  )
+
+# ── Comorbidités (déjà encodées 0/1 par l'étape 3) ────────
+df_clean <- df_clean %>%
+  mutate(
+    HTA_Diagnostiquee    = if_else(is.na(BPQ020), 0L, as.integer(BPQ020)),
+    Diabete              = if_else(is.na(DIQ010), 0L, as.integer(DIQ010)),
+    Maladie_Coronarienne = if_else(is.na(MCQ160E), 0L, as.integer(MCQ160E)),
+    AVC                  = if_else(is.na(MCQ160F), 0L, as.integer(MCQ160F)),
+    Fumeur               = if_else(is.na(SMQ020), 0L, as.integer(SMQ020)),
+    Score_Comorbidites   = rowSums(cbind(
+      HTA_Diagnostiquee, Diabete, Maladie_Coronarienne, AVC
+    ), na.rm = TRUE)
+  )
+
+# Suppression des participants sans score de dépression
+df_clean <- df_clean %>% filter(!is.na(Score_Depression))
+
+cat(sprintf("Dataset après filtre PHQ-9 complet : %d participants\n", nrow(df_clean)))
+```
+
+---
+
+# Bilan Qualité du Dataset Nettoyé
+
+## Tableau des variables
+
+```{r bilan_variables}
+tibble(
+  Variable  = colnames(df_clean),
+  Type      = sapply(df_clean, function(x) class(x)[1]),
+  N_valides = sapply(df_clean, function(x) sum(!is.na(x))),
+  N_NA      = sapply(df_clean, function(x) sum(is.na(x))),
+  Pct_NA    = round(100 * sapply(df_clean, function(x) mean(is.na(x))), 1)
+) %>%
+  mutate(Alerte = if_else(Pct_NA > 20, "⚠ > 20%", "")) %>%
+  kbl(caption = "Récapitulatif des variables du dataset final nettoyé") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = TRUE, font_size = 10) %>%
+  column_spec(6, bold = TRUE, color = "red") %>%
+  scroll_box(height = "400px")
+```
+
+## Graphique des données manquantes résiduelles
+
+```{r plot_missing_final}
+df_clean %>%
+  summarise(across(everything(), ~ mean(is.na(.)) * 100)) %>%
+  pivot_longer(everything(), names_to = "Variable", values_to = "Pct_NA") %>%
+  filter(Pct_NA > 0) %>%
+  arrange(desc(Pct_NA)) %>%
+  mutate(
+    Variable = fct_reorder(Variable, Pct_NA),
+    Couleur  = case_when(
+      Pct_NA > 20 ~ "#e74c3c",
+      Pct_NA > 5  ~ "#f39c12",
+      TRUE        ~ "#2ecc71"
+    )
+  ) %>%
+  ggplot(aes(x = Variable, y = Pct_NA, fill = Couleur)) +
+  geom_col(alpha = 0.85) +
+  geom_text(aes(label = sprintf("%.1f%%", Pct_NA)),
+            hjust = -0.1, size = 2.5) +
+  scale_fill_identity() +
+  scale_y_continuous(limits = c(0, 35)) +
+  coord_flip() +
+  labs(title = "Données Manquantes Résiduelles — Dataset Nettoyé",
+       subtitle = "Vert < 5% | Orange 5-20% | Rouge > 20%",
+       x = NULL, y = "% NA") +
+  theme_clean
+```
+
+---
+
+# Statistiques Descriptives Globales
+
+## Synthèse par sexe
+
+```{r stats_desc_sexe}
+df_clean %>%
+  group_by(Sexe) %>%
+  summarise(
+    N                      = n(),
+    Age_moyen              = round(mean(RIDAGEYR, na.rm = TRUE), 1),
+    IMC_moyen              = round(mean(IMC, na.rm = TRUE), 1),
+    Minutes_Assis_moyen    = round(mean(Minutes_Assis, na.rm = TRUE), 0),
+    Sommeil_Semaine_moyen  = round(mean(Sommeil_Semaine, na.rm = TRUE), 1),
+    Score_Depression_moyen = round(mean(Score_Depression, na.rm = TRUE), 1),
+    Score_Comorbidites_moy = round(mean(Score_Comorbidites, na.rm = TRUE), 2),
+    .groups = "drop"
+  ) %>%
+  kbl(caption = "Moyennes des indicateurs clés par sexe") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+```
+
+## Distributions de contrôle
+
+```{r distributions_controle, fig.height=9}
+p1 <- ggplot(df_clean, aes(x = RIDAGEYR, fill = Sexe)) +
+  geom_histogram(binwidth = 2, color = "white", alpha = 0.85) +
+  scale_fill_manual(values = pal_sexe) +
+  facet_wrap(~ Sexe) +
+  labs(title = "Âge", x = "Années", y = "N") +
+  theme_clean + theme(legend.position = "none")
+
+p2 <- ggplot(df_clean %>% filter(!is.na(IMC)), aes(x = IMC, fill = Sexe)) +
+  geom_histogram(binwidth = 1, color = "white", alpha = 0.85) +
+  geom_vline(xintercept = c(18.5, 25, 30), linetype = "dashed",
+             color = "#e74c3c", linewidth = 0.7) +
+  scale_fill_manual(values = pal_sexe) +
+  facet_wrap(~ Sexe) +
+  labs(title = "IMC", x = "kg/m²", y = "N") +
+  theme_clean + theme(legend.position = "none")
+
+p3 <- ggplot(df_clean %>% filter(!is.na(Minutes_Assis)),
+             aes(x = Minutes_Assis, fill = Sexe)) +
+  geom_histogram(binwidth = 30, color = "white", alpha = 0.85) +
+  geom_vline(xintercept = 480, linetype = "dashed",
+             color = "#e74c3c", linewidth = 0.8) +
+  scale_fill_manual(values = pal_sexe) +
+  facet_wrap(~ Sexe) +
+  labs(title = "Minutes Assises / Jour", x = "Minutes", y = "N") +
+  theme_clean + theme(legend.position = "none")
+
+p4 <- ggplot(df_clean %>% filter(!is.na(Sommeil_Semaine)),
+             aes(x = Sommeil_Semaine, fill = Sexe)) +
+  geom_histogram(binwidth = 0.5, color = "white", alpha = 0.85) +
+  geom_vline(xintercept = 7, linetype = "dashed",
+             color = "#e74c3c", linewidth = 0.8) +
+  scale_fill_manual(values = pal_sexe) +
+  facet_wrap(~ Sexe) +
+  labs(title = "Heures de Sommeil (semaine)", x = "Heures", y = "N") +
+  theme_clean + theme(legend.position = "none")
+
+p5 <- ggplot(df_clean %>% filter(!is.na(Score_Depression)),
+             aes(x = Score_Depression, fill = Sexe)) +
+  geom_histogram(binwidth = 1, color = "white", alpha = 0.85) +
+  geom_vline(xintercept = c(5, 10, 15), linetype = "dashed",
+             color = "grey40", linewidth = 0.7) +
+  scale_fill_manual(values = pal_sexe) +
+  facet_wrap(~ Sexe) +
+  labs(title = "Score Dépression PHQ-9", x = "Score (0-27)", y = "N") +
+  theme_clean + theme(legend.position = "none")
+
+(p1 | p2) / (p3 | p4) / p5 +
+  plot_annotation(
+    title   = "Distributions de Contrôle — Post Data Cleaning (Exhaustif 347 vars)",
+    caption = "Projet TEMPORORME | NHANES 2021-2023 (20-65 ans)",
+    theme   = theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  )
+```
+
+---
+
+# Score de Fragilité de Rockwood — Version Étendue
+
+## Principe et déficits retenus
+
+Le **Frailty Index (FI) de Rockwood** exploite ici l'intégralité des variables disponibles après nettoyage.
+On retient **20 déficits** couvrant cinq domaines : métabolique, cardio-vasculaire, mental/comportemental, fonctionnel, et mode de vie.
+
+$$FI = \frac{\text{Nombre de déficits présents}}{\text{Nombre d'items valides évalués}}$$
+
+Un **FI ≥ 0.25** signe la fragilité clinique (seuil Rockwood standard).
+
+```{r rockwood_20_deficits}
+# ============================================================
+#  20 DÉFICITS ÉTENDUS — 5 domaines
+#
+#  DOMAINE 1 : MÉTABOLIQUE (4 déficits)
+#  D_Obesite, D_SousPoids, D_Diabete, D_HTA
+#
+#  DOMAINE 2 : CARDIOVASCULAIRE (3 déficits)
+#  D_CardioCoronaire, D_AVC, D_HTA (partagé)
+#
+#  DOMAINE 3 : MENTAL / COMPORTEMENTAL (4 déficits)
+#  D_Depression, D_Fatigue, D_ManqueSommeil, D_Alcool
+#
+#  DOMAINE 4 : FONCTIONNEL (5 déficits)
+#  D_Sedentarite, D_AuditionFaible, D_SantéGenerale,
+#  D_VisiteHopital, D_InsSecAlim
+#
+#  DOMAINE 5 : MODE DE VIE (4 déficits)
+#  D_Fumeur, D_SommeilWE, D_NbMedicaments, D_PoidsSurDeclare
+# ============================================================
+
+df_clean <- df_clean %>%
+  mutate(
+
+    # ── DOMAINE 1 : Métabolique ────────────────────────────
+    D_Obesite     = if_else(!is.na(IMC),    as.integer(IMC >= 30),    NA_integer_),
+    D_SousPoids   = if_else(!is.na(IMC),    as.integer(IMC < 18.5),   NA_integer_),
+    D_Diabete     = Diabete,
+    D_HTA         = HTA_Diagnostiquee,
+
+    # ── DOMAINE 2 : Cardiovasculaire ──────────────────────
+    D_CardioCoronaire = Maladie_Coronarienne,
+    D_AVC             = AVC,
+
+    # ── DOMAINE 3 : Mental / Comportemental ───────────────
+    D_Depression      = if_else(!is.na(Score_Depression),
+                                as.integer(Score_Depression >= 5), NA_integer_),
+    D_Fatigue         = Flag_Fatigue,
+    D_ManqueSommeil   = Flag_Manque_Sommeil,
+    # Consommation excessive d'alcool : ALQ130 = nb verres/jour quand boit
+    # Seuil OMS : >2 verres/j pour les femmes, >3 pour les hommes
+    D_Alcool = if_else(
+      !is.na(ALQ130) & !is.na(Sexe),
+      as.integer(
+        (as.character(Sexe) == "Femme" & ALQ130 > 2) |
+        (as.character(Sexe) == "Homme" & ALQ130 > 3)
+      ),
+      NA_integer_
+    ),
+
+    # ── DOMAINE 4 : Fonctionnel ───────────────────────────
+    D_Sedentarite  = Flag_Sedentaire,
+    # Audition : AUQ054 → codé 0/1 en étape 3 (1 = problème)
+    # AUQ054 est une variable ordinale ; on teste si la valeur originale
+    # signale une difficulté (traitement via facteur encodé)
+    D_AuditionFaible = {
+      aud_raw <- as.character(df_imputed$AUQ054)
+      if_else(
+        aud_raw %in% c("Little trouble", "Moderate hearing trouble",
+                       "A lot of hearing trouble", "Deaf"),
+        1L, 0L
+      )
+    },
+    # Santé générale auto-rapportée (HUQ010) : Poor ou Fair = déficit
+    D_SanteGenerale = {
+      sg <- as.character(df_imputed$HUQ010)
+      if_else(sg %in% c("Fair", "Poor"), 1L, 0L)
+    },
+    # Hospitalisation dans l'année (HUQ042 >= 1 nuit)
+    D_VisiteHopital = {
+      hq <- suppressWarnings(as.numeric(as.character(df_imputed$HUQ042)))
+      if_else(!is.na(hq) & hq >= 1, 1L, 0L)
+    },
+    # Insécurité alimentaire (FSDAD : Adult Food Security Score > 0)
+    D_InsecAlim = {
+      fa <- suppressWarnings(as.numeric(as.character(df_imputed$FSDAD)))
+      if_else(!is.na(fa) & fa > 0, 1L, 0L)
+    },
+
+    # ── DOMAINE 5 : Mode de vie ───────────────────────────
+    D_Fumeur = Fumeur,
+    # Décalage week-end : >2h de différence entre sommeil WE et semaine
+    D_SommeilDecalage = if_else(
+      !is.na(Sommeil_WE) & !is.na(Sommeil_Semaine),
+      as.integer(abs(Sommeil_WE - Sommeil_Semaine) > 2),
+      NA_integer_
+    ),
+    # Prise de médicaments : RXQ033 = nb de médicaments sur ordonnance
+    D_NbMedicaments = {
+      rx <- suppressWarnings(as.numeric(as.character(df_imputed$RXQ033)))
+      if_else(!is.na(rx) & rx >= 3, 1L, 0L)
+    },
+    # Surpoids auto-déclaré vs mesuré : écart IMC > 3 entre WHD050
+    # (poids souhaité en livres) et poids actuel
+    D_PoidsSurDeclare = {
+      wd <- suppressWarnings(as.numeric(as.character(df_imputed$WHD050)))
+      if_else(!is.na(wd) & !is.na(Poids_livres),
+              as.integer((Poids_livres - wd) > 20),
+              NA_integer_)
+    }
+  )
+
+# Vecteur des 20 déficits
+deficits_20 <- c(
+  # Métabolique
+  "D_Obesite","D_SousPoids","D_Diabete","D_HTA",
+  # Cardiovasculaire
+  "D_CardioCoronaire","D_AVC",
+  # Mental
+  "D_Depression","D_Fatigue","D_ManqueSommeil","D_Alcool",
+  # Fonctionnel
+  "D_Sedentarite","D_AuditionFaible","D_SanteGenerale",
+  "D_VisiteHopital","D_InsecAlim",
+  # Mode de vie
+  "D_Fumeur","D_SommeilDecalage","D_NbMedicaments","D_PoidsSurDeclare"
+)
+
+# Labels lisibles pour les graphiques
+labels_deficits <- c(
+  "Obésité (IMC ≥ 30)","Sous-poids (IMC < 18.5)","Diabète","HTA diagnostiquée",
+  "Maladie coronarienne","AVC",
+  "Dépression (PHQ-9 ≥ 5)","Fatigue (PHQ-9 item)","Manque de sommeil (<7h)",
+  "Alcool excessif (OMS)",
+  "Sédentarité (>480 min/j)","Trouble auditif","Santé perçue faible",
+  "Hospitalisation ≥1 nuit","Insécurité alimentaire",
+  "Fumeur (vie)","Décalage sommeil WE (>2h)","≥3 médicaments",
+  "Surpoids auto-déclaré"
+)
+
+cat(sprintf("FI Rockwood étendu : %d déficits retenus\n", length(deficits_20)))
+```
+
+## Calcul du FI Rockwood (20 déficits)
+
+```{r rockwood_calcul}
+# ── Calcul du FI avec règle des 70% d'items valides ───────
+df_clean <- df_clean %>%
+  mutate(
+    N_Deficits      = rowSums(across(all_of(deficits_20)), na.rm = TRUE),
+    N_Items_Valides = rowSums(!is.na(across(all_of(deficits_20)))),
+    FI_Rockwood     = if_else(
+      N_Items_Valides >= ceiling(0.70 * length(deficits_20)),
+      round(N_Deficits / N_Items_Valides, 3),
+      NA_real_
+    ),
+    Cat_Fragilite   = factor(case_when(
+      FI_Rockwood <  0.10              ~ "Robuste",
+      FI_Rockwood >= 0.10 & FI_Rockwood < 0.25 ~ "Pré-fragile",
+      FI_Rockwood >= 0.25              ~ "Fragile",
+      TRUE                             ~ NA_character_
+    ), levels = c("Robuste","Pré-fragile","Fragile"), ordered = TRUE)
+  )
+
+cat(sprintf("FI Rockwood : médiane=%.3f | min=%.3f | max=%.3f\n",
+            median(df_clean$FI_Rockwood, na.rm = TRUE),
+            min(df_clean$FI_Rockwood,    na.rm = TRUE),
+            max(df_clean$FI_Rockwood,    na.rm = TRUE)))
+cat(sprintf("NA FI : %d (%.1f%%)\n",
+            sum(is.na(df_clean$FI_Rockwood)),
+            100 * mean(is.na(df_clean$FI_Rockwood))))
+cat("\nCatégories de fragilité :\n")
+print(table(df_clean$Cat_Fragilite, useNA = "always"))
+```
+
+## Prévalence de la fragilité par sexe
+
+```{r rockwood_par_sexe}
+df_clean %>%
+  filter(!is.na(Cat_Fragilite)) %>%
+  count(Sexe, Cat_Fragilite) %>%
+  group_by(Sexe) %>%
+  mutate(Pct = round(100 * n / sum(n), 1)) %>%
+  ungroup() %>%
+  kbl(col.names = c("Sexe","Catégorie","N","%"),
+      caption   = "Répartition des catégories de fragilité par sexe (20 déficits)") %>%
+  kable_styling(bootstrap_options = c("striped","hover"), full_width = FALSE)
+```
+
+---
+
+# Visualisations — Fragilité
+
+## Distribution du FI et catégories par sexe
+
+```{r rockwood_plots_principaux, fig.height=8}
+
+p_fi <- ggplot(df_clean %>% filter(!is.na(FI_Rockwood)),
+               aes(x = FI_Rockwood, fill = Sexe)) +
+  geom_density(alpha = 0.55, color = NA) +
+  geom_vline(xintercept = c(0.10, 0.25),
+             linetype = "dashed", color = "grey40", linewidth = 0.7) +
+  annotate("text", x = 0.04, y = Inf, label = "Robuste",
+           vjust = 1.5, size = 2.8, color = "grey40") +
+  annotate("text", x = 0.175, y = Inf, label = "Pré-fragile",
+           vjust = 1.5, size = 2.8, color = "grey40") +
+  annotate("text", x = 0.36, y = Inf, label = "Fragile",
+           vjust = 1.5, size = 2.8, color = "grey40") +
+  scale_fill_manual(values = pal_sexe) +
+  labs(title    = "Distribution du Frailty Index de Rockwood (20 déficits)",
+       subtitle = "Seuils : Robuste < 0.10 | Pré-fragile 0.10-0.25 | Fragile ≥ 0.25",
+       x = "FI Rockwood", y = "Densité", fill = NULL) +
+  theme_clean
+
+p_cat <- df_clean %>%
+  filter(!is.na(Cat_Fragilite), !is.na(Sexe)) %>%
+  count(Sexe, Cat_Fragilite) %>%
+  group_by(Sexe) %>%
+  mutate(Pct = 100 * n / sum(n)) %>%
+  ungroup() %>%
+  ggplot(aes(x = Sexe, y = Pct, fill = Cat_Fragilite)) +
+  geom_col(alpha = 0.88, width = 0.6) +
+  geom_text(aes(label = sprintf("%.1f%%", Pct)),
+            position = position_stack(vjust = 0.5),
+            size = 3.5, fontface = "bold", color = "white") +
+  scale_fill_manual(values = pal_fragile) +
+  labs(title = "Catégories de Fragilité par Sexe",
+       x = NULL, y = "%", fill = "Catégorie") +
+  theme_clean
+
+p_age <- df_clean %>%
+  filter(!is.na(FI_Rockwood), !is.na(Tranche_Age)) %>%
+  group_by(Sexe, Tranche_Age) %>%
+  summarise(FI_Moy = mean(FI_Rockwood, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = Tranche_Age, y = FI_Moy, fill = Sexe)) +
+  geom_col(position = "dodge", alpha = 0.85, width = 0.7) +
+  geom_hline(yintercept = c(0.10, 0.25),
+             linetype = "dashed", color = "grey40", linewidth = 0.8) +
+  scale_fill_manual(values = pal_sexe) +
+  labs(title = "FI Rockwood Moyen par Tranche d'Âge et Sexe",
+       x = "Tranche d'âge", y = "FI moyen", fill = NULL) +
+  theme_clean
+
+(p_fi | p_cat) / p_age +
+  plot_annotation(
+    title   = "Fragilité de Rockwood — NHANES 2021-2023 | 20-65 ans | 20 déficits",
+    caption = "Projet TEMPORORME",
+    theme   = theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  )
+```
+
+## Tableau récapitulatif des 20 déficits par sexe
+
+```{r rockwood_deficits_table}
+tibble(
+  Deficit = deficits_20,
+  Label   = labels_deficits
+) %>%
+  mutate(
+    Femmes_pct = map_dbl(Deficit, ~ {
+      x <- df_clean %>% filter(as.character(Sexe) == "Femme") %>% pull(.x)
+      round(100 * mean(x == 1, na.rm = TRUE), 1)
+    }),
+    Hommes_pct = map_dbl(Deficit, ~ {
+      x <- df_clean %>% filter(as.character(Sexe) == "Homme") %>% pull(.x)
+      round(100 * mean(x == 1, na.rm = TRUE), 1)
+    }),
+    Total_pct = map_dbl(Deficit, ~ {
+      x <- df_clean %>% pull(.x)
+      round(100 * mean(x == 1, na.rm = TRUE), 1)
+    })
+  ) %>%
+  select(-Deficit) %>%
+  kbl(col.names = c("Déficit","Femmes (%)","Hommes (%)","Total (%)"),
+      caption   = "Prévalence de chaque déficit de Rockwood (20 items) par sexe") %>%
+  kable_styling(bootstrap_options = c("striped","hover","condensed"),
+                full_width = FALSE)
+```
+
+---
+
+# Analyse par Tranche d'Âge et Catégorie de Fragilité
+
+## Prévalence des déficits (Pré-fragiles et Fragiles)
+
+```{r prevalence_age_fi}
+df_clean <- df_clean %>%
+  mutate(Tranche_Age = cut(RIDAGEYR,
+                           breaks = c(20, 30, 50, 66),
+                           labels = c("20-29","30-49","50-65"),
+                           right  = FALSE))
+
+prevalence_age_fi <- df_clean %>%
+  filter(!is.na(Cat_Fragilite), !is.na(Tranche_Age)) %>%
+  group_by(Tranche_Age, Cat_Fragilite) %>%
+  summarise(across(all_of(deficits_20), ~ mean(.x, na.rm = TRUE)), .groups = "drop") %>%
+  pivot_longer(cols = all_of(deficits_20),
+               names_to = "Deficit", values_to = "Prevalence") %>%
+  left_join(tibble(Deficit = deficits_20, Label = labels_deficits), by = "Deficit") %>%
+  arrange(Tranche_Age, Cat_Fragilite, desc(Prevalence))
+
+head(prevalence_age_fi, 10)
+```
+
+## Graphiques de prévalence — Pré-fragiles vs Fragiles
+
+```{r plot_prevalence_fragilite, fig.height=14, fig.width=20}
+
+make_plot_prev <- function(data, tranche, categorie, couleur_low, couleur_high) {
+  data %>%
+    filter(Tranche_Age == tranche, Cat_Fragilite == categorie) %>%
+    mutate(Label = reorder(Label, Prevalence)) %>%
+    ggplot(aes(x = Prevalence, y = Label, fill = Prevalence)) +
+    geom_col(width = 0.55, alpha = 0.9) +
+    scale_fill_gradient(low = couleur_low, high = couleur_high) +
+    scale_x_continuous(labels = scales::percent_format(accuracy = 1)) +
+    labs(title = sprintf("%s — %s", categorie, tranche),
+         x = "Prévalence", y = NULL) +
+    theme_clean +
+    theme(
+      axis.text.y   = element_text(size = 9),
+      plot.title    = element_text(size = 11, face = "bold"),
+      legend.position = "none"
+    )
+}
+
+# Pré-fragiles
+pr_20 <- make_plot_prev(prevalence_age_fi,"20-29","Robuste","green","green4")
+pr_30 <- make_plot_prev(prevalence_age_fi,"30-49","Robuste","green","green4")
+pr_50 <- make_plot_prev(prevalence_age_fi,"50-65","Robuste","green","green4")
+
+pp_20 <- make_plot_prev(prevalence_age_fi,"20-29","Pré-fragile","#f9e79f","#f39c12")
+pp_30 <- make_plot_prev(prevalence_age_fi,"30-49","Pré-fragile","#f9e79f","#f39c12")
+pp_50 <- make_plot_prev(prevalence_age_fi,"50-65","Pré-fragile","#f9e79f","#f39c12")
+
+# Fragiles
+pf_20 <- make_plot_prev(prevalence_age_fi,"20-29","Fragile","#f5b7b1","#e74c3c")
+pf_30 <- make_plot_prev(prevalence_age_fi,"30-49","Fragile","#f5b7b1","#e74c3c")
+pf_50 <- make_plot_prev(prevalence_age_fi,"50-65","Fragile","#f5b7b1","#e74c3c")
+
+(pr_20|pp_20 | pf_20) / (pr_30|pp_30 | pf_30) / (pr_50|pp_50 | pf_50) +
+  plot_annotation(
+    title   = "Prévalence des 20 Déficits par Tranche d'Âge et Catégorie de Fragilité",
+    caption = "Projet TEMPORORME | NHANES 2021-2023",
+    theme   = theme(plot.title = element_text(face = "bold", hjust = 0.5))
+  )
+```
+
+---
+
+# Score Composite d'Importance des Déficits
+
+$$Composite\ Score = \frac{Pearson_{normalisé} + MI_{normalisée} + RF_{normalisée}}{3}$$
+
+```{r composite_importance_function}
+library(randomForest)
+library(infotheo)
+
+compute_importance <- function(data, deficit_cols) {
+
+  # Filtrer les lignes avec FI valide
+  data <- data %>%
+    filter(!is.na(FI_Rockwood)) %>%
+    select(all_of(deficit_cols), FI_Rockwood) %>%
+    mutate(across(all_of(deficit_cols), ~ ifelse(is.na(.x), 0, .x)))
+
+  if (nrow(data) < 20) {
+    return(
+      tibble(
+        Deficit   = deficit_cols,
+        Pearson   = NA_real_, MI = NA_real_,
+        RF_Importance = NA_real_, Composite = NA_real_
+      )
+    )
+  }
+
+  # 1. Pearson
+  pearson_scores <- sapply(deficit_cols, function(v) {
+    val <- cor(data[[v]], data$FI_Rockwood, use = "complete.obs")
+    if (is.na(val)) 0 else abs(val)
+  })
+
+  # 2. Information Mutuelle
+  mi_scores <- sapply(deficit_cols, function(v) {
+    tryCatch(
+      mutinformation(discretize(data[[v]]), discretize(data$FI_Rockwood)),
+      error = function(e) 0
+    )
+  })
+  mi_scores[is.na(mi_scores)] <- 0
+
+  # 3. Random Forest
+  rf_data <- data %>% mutate(across(all_of(deficit_cols), as.numeric))
+  rf_model <- randomForest(FI_Rockwood ~ ., data = rf_data,
+                           ntree = 100, importance = TRUE)
+  rf_imp <- importance(rf_model)[, "%IncMSE"]
+  rf_imp[is.na(rf_imp)] <- 0
+
+  # 4. Normalisation + composite
+  normalize <- function(x) {
+    r <- max(x) - min(x)
+    if (r == 0) return(rep(0, length(x)))
+    (x - min(x)) / r
+  }
+
+  tibble(
+    Deficit       = deficit_cols,
+    Pearson       = pearson_scores,
+    MI            = mi_scores,
+    RF_Importance = rf_imp[deficit_cols]
+  ) %>%
+    mutate(
+      Pearson_n = normalize(Pearson),
+      MI_n      = normalize(MI),
+      RF_n      = normalize(RF_Importance),
+      Composite = round((Pearson_n + MI_n + RF_n) / 3, 4)
+    ) %>%
+    arrange(desc(Composite))
+}
+```
+
+```{r compute_composite, fig.height=14, fig.width=20}
+
+df_imp_data <- df_clean %>%
+  select(Tranche_Age, Cat_Fragilite, FI_Rockwood, all_of(deficits_20)) %>%
+  filter(!is.na(FI_Rockwood))
+imp_20_rob <- compute_importance(df_imp_data %>% filter(Tranche_Age == "20-29", Cat_Fragilite == "Robuste"),deficits_20)
+imp_30_rob <- compute_importance(df_imp_data %>% filter(Tranche_Age == "30-49", Cat_Fragilite == "Robuste"),deficits_20)
+imp_50_rob <- compute_importance(df_imp_data %>% filter(Tranche_Age == "50-65", Cat_Fragilite == "Robuste"),deficits_20)
+imp_20_pre <- compute_importance(
+  df_imp_data %>% filter(Tranche_Age == "20-29", Cat_Fragilite == "Pré-fragile"),
+  deficits_20)
+imp_20_fra <- compute_importance(
+  df_imp_data %>% filter(Tranche_Age == "20-29", Cat_Fragilite == "Fragile"),
+  deficits_20)
+imp_30_pre <- compute_importance(
+  df_imp_data %>% filter(Tranche_Age == "30-49", Cat_Fragilite == "Pré-fragile"),
+  deficits_20)
+imp_30_fra <- compute_importance(
+  df_imp_data %>% filter(Tranche_Age == "30-49", Cat_Fragilite == "Fragile"),
+  deficits_20)
+imp_50_pre <- compute_importance(
+  df_imp_data %>% filter(Tranche_Age == "50-65", Cat_Fragilite == "Pré-fragile"),
+  deficits_20)
+imp_50_fra <- compute_importance(
+  df_imp_data %>% filter(Tranche_Age == "50-65", Cat_Fragilite == "Fragile"),
+  deficits_20)
+
+# Ajout des labels lisibles
+ajouter_labels <- function(df) {
+  df %>%
+    left_join(tibble(Deficit = deficits_20, Label = labels_deficits), by = "Deficit")
+}
+imp_20_pre <- ajouter_labels(imp_20_pre)
+imp_20_fra <- ajouter_labels(imp_20_fra)
+imp_30_pre <- ajouter_labels(imp_30_pre)
+imp_30_fra <- ajouter_labels(imp_30_fra)
+imp_50_pre <- ajouter_labels(imp_50_pre)
+imp_50_fra <- ajouter_labels(imp_50_fra)
+
+col_robuste <- c(low = "#d5f5e3", high = "#27ae60")   # vert
+col_prefra  <- c(low = "#fdebd0", high = "#e67e22")   # orange
+col_fragile <- c(low = "#f5b7b1", high = "#c0392b")   # rouge
+# --- Fonction de plot ---
+plot_importance <- function(data, title, palette) {
+  ggplot(data,
+         aes(x = Composite,
+             y = reorder(Deficit, Composite),
+             fill = Composite)) +
+    geom_col(width = 0.7, alpha = 0.9) +
+    scale_fill_gradient(low = palette["low"], high = palette["high"]) +
+    labs(title = title,
+         x = "Score Composite",
+         y = "Déficit") +
+    theme_clean
+}
+
+# --- Assemblage final : 3 lignes × 3 colonnes ---
+(
+  plot_importance(imp_20_rob, "Robustes (20–29 ans)", col_robuste) |
+  plot_importance(imp_20_pre, "Pré-fragiles (20–29 ans)", col_prefra) |
+  plot_importance(imp_20_fra, "Fragiles (20–29 ans)", col_fragile)
+) /
+(
+  plot_importance(imp_30_rob, "Robustes (30–49 ans)", col_robuste) |
+  plot_importance(imp_30_pre, "Pré-fragiles (30–49 ans)", col_prefra) |
+  plot_importance(imp_30_fra, "Fragiles (30–49 ans)", col_fragile)
+) /
+(
+  plot_importance(imp_50_rob, "Robustes (50–65 ans)", col_robuste) |
+  plot_importance(imp_50_pre, "Pré-fragiles (50–65 ans)", col_prefra) |
+  plot_importance(imp_50_fra, "Fragiles (50–65 ans)", col_fragile)
+)
+```
+
+---
+
+# Export des Datasets Nettoyés
+
+```{r export, include=FALSE}
+# ============================================================
+#  EXPORTS FINAUX
+#  1. CSV global nettoyé (toutes variables)
+#  2. Excel stratifié par sexe avec FI Rockwood
+# ============================================================
+
+# Sélection des colonnes d'intérêt analytique pour l'export allégé
+cols_export_core <- c(
+  "SEQN", "RIDAGEYR", "Sexe", "Ethnie", "Education", "Statut_Marital",
+  "Revenu_ratio", "Cat_Revenu",
+  "Taille_cm", "Poids_kg", "IMC", "Cat_IMC",
+  "Minutes_Assis", "Flag_Sedentaire",
+  "Sommeil_Semaine", "Sommeil_WE", "Sommeil_Moy", "Flag_Manque_Sommeil",
+  "Score_Depression", "Cat_Depression", "Flag_Fatigue",
+  "HTA_Diagnostiquee", "Diabete", "Maladie_Coronarienne",
+  "AVC", "Fumeur", "Score_Comorbidites",
+  all_of(deficits_20),
+  "N_Deficits", "N_Items_Valides", "FI_Rockwood", "Cat_Fragilite",
+  "Tranche_Age"
+)
+
+dataset_export <- df_clean %>%
+  select(any_of(cols_export_core))
+
+# ── CSV global ─────────────────────────────────────────────
+write_csv(dataset_export, "NHANES_Clean_Exhaustif_20_65.csv")
+
+# ── Excel par sexe avec FI ─────────────────────────────────
+femmes_fi <- dataset_export %>% filter(as.character(Sexe) == "Femme")
+hommes_fi  <- dataset_export %>% filter(as.character(Sexe) == "Homme")
+
+write_xlsx(
+  list(Femmes = femmes_fi, Hommes = hommes_fi),
+  "NHANES_Exhaustif_par_sexe_avec_FI.xlsx"
+)
+
+cat("==============================================\n")
+cat("EXPORTS TERMINÉS\n")
+cat("==============================================\n")
+cat(sprintf("CSV     : NHANES_Clean_Exhaustif_20_65.csv\n"))
+cat(sprintf("Excel   : NHANES_Exhaustif_par_sexe_avec_FI.xlsx\n"))
+cat(sprintf("Lignes  : %d participants\n", nrow(dataset_export)))
+cat(sprintf("Colonnes export : %d variables\n", ncol(dataset_export)))
+cat(sprintf("Femmes  : %d | Hommes : %d\n", nrow(femmes_fi), nrow(hommes_fi)))
+cat(sprintf("FI — Femmes : médiane=%.3f | Fragiles=%.1f%%\n",
+            median(femmes_fi$FI_Rockwood, na.rm = TRUE),
+            100 * mean(femmes_fi$FI_Rockwood >= 0.25, na.rm = TRUE)))
+cat(sprintf("FI — Hommes : médiane=%.3f | Fragiles=%.1f%%\n",
+            median(hommes_fi$FI_Rockwood, na.rm = TRUE),
+            100 * mean(hommes_fi$FI_Rockwood >= 0.25, na.rm = TRUE)))
+cat("==============================================\n")
+```
+
+
+
+
+
+# ============================================================
+#  Modèle XGBOOST 
+# ============================================================
+
+# Préparation des données pour le modèle XGBOOST 
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(xgboost)
+library(caret)
+ 
+# ── Thème et palette ──────────────────────────────────────────
+pal_fragile <- c("Robuste" = "#2ecc71",
+                 "Pré-fragile" = "#f39c12",
+                 "Fragile" = "#e74c3c")
+ 
+theme_clean <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title    = element_text(face = "bold", hjust = 0.5, size = 14),
+    plot.subtitle = element_text(hjust = 0.5, color = "grey50", size = 11),
+    panel.grid.minor = element_blank(),
+    legend.position  = "bottom"
+  )
+
+# ── Chargement ────────────────────────────────────────────────
+FILE <- "NHANES_Clean_Exhaustif_20_65.csv"
+df   <- read.csv(FILE, stringsAsFactors = FALSE) %>%
+  filter(!is.na(Cat_Fragilite), !is.na(FI_Rockwood)) %>%
+  mutate(
+    Cat_Fragilite = factor(Cat_Fragilite,
+                           levels = c("Robuste", "Pré-fragile", "Fragile"),
+                           ordered = TRUE),
+    Tranche_Age = factor(Tranche_Age,
+                         levels = c("20-29", "30-49", "50-65"))
+  )
+ 
+cat("Données chargées :", nrow(df), "participants\n\n")
+ 
+d_cols <- c("D_Obesite","D_SousPoids","D_Diabete","D_HTA",
+            "D_CardioCoronaire","D_AVC","D_Depression","D_Fatigue",
+            "D_ManqueSommeil","D_Alcool","D_Sedentarite","D_AuditionFaible",
+            "D_SanteGenerale","D_VisiteHopital","D_InsecAlim","D_Fumeur",
+            "D_SommeilDecalage","D_NbMedicaments","D_PoidsSurDeclare")
+ 
+labels_deficits <- c(
+  D_Obesite        = "Obésité",
+  D_SousPoids      = "Sous-poids",
+  D_Diabete        = "Diabète",
+  D_HTA            = "Hypertension",
+  D_CardioCoronaire= "Cardio coronaire",
+  D_AVC            = "AVC",
+  D_Depression     = "Dépression (PHQ≥5)",
+  D_Fatigue        = "Fatigue",
+  D_ManqueSommeil  = "Manque de sommeil",
+  D_Alcool         = "Alcool excessif",
+  D_Sedentarite    = "Sédentarité",
+  D_AuditionFaible = "Trouble auditif",
+  D_SanteGenerale  = "Santé perçue faible",
+  D_VisiteHopital  = "Hospitalisation",
+  D_InsecAlim      = "Insécurité alim.",
+  D_Fumeur         = "Tabagisme",
+  D_SommeilDecalage= "Décalage sommeil WE",
+  D_NbMedicaments  = "≥3 médicaments",
+  D_PoidsSurDeclare= "Surpoids déclaré"
+)
+ 
+```
+
+# Analyse du modèle XGBoost : Robuste vs Pré-fragile
+
+
+```{r}
+
+
+# ── Évaluation du modèle + SHAP normalisé en % ───────────
+
+# Calcul des métriques de performance
+probs3 <- predict(model3, dtest3)
+preds3 <- ifelse(probs3 > 0.5, 1L, 0L)
+
+acc  <- mean(preds3 == y_te)
+sens <- sum(preds3 == 1 & y_te == 1) / max(sum(y_te == 1), 1)
+spec <- sum(preds3 == 0 & y_te == 0) / max(sum(y_te == 0), 1)
+prec <- sum(preds3 == 1 & y_te == 1) / max(sum(preds3 == 1), 1)
+f1   <- if ((prec + sens) > 0) 2 * (prec * sens) / (prec + sens) else 0
+
+cat(sprintf("\n[Population globale] Accuracy: %.3f | Sensibilité: %.3f | Spécificité: %.3f | F1-score: %.3f\n",
+            acc, sens, spec, f1))
+
+# Calcul des contributions SHAP brutes sur toutes les données
+shap_matrix <- predict(model3, X_bin, predcontrib = TRUE)
+shap_viz    <- shap_matrix[, -ncol(shap_matrix)]  # suppression colonne BIAS
+
+# Préparation des données : importance moyenne → normalisée en %
+shap_pct <- data.frame(
+  Variable  = colnames(shap_viz),
+  SHAP_mean = colMeans(abs(shap_viz))
+) %>%
+  arrange(desc(SHAP_mean)) %>%
+  head(13) %>%
+  mutate(
+    Pct   = SHAP_mean / sum(SHAP_mean) * 100,
+    Label = ifelse(Variable %in% names(labels_deficits),
+                   labels_deficits[Variable], Variable),
+    Label = factor(Label, levels = rev(Label))
+  )
+
+# Graphique
+p_shap_pct <- ggplot(shap_pct, aes(x = Label, y = Pct, fill = Pct)) +
+  geom_col(width = 0.7, show.legend = FALSE, alpha = 0.9) +
+  geom_text(aes(label = sprintf("%.1f%%", Pct)),
+            hjust = -0.15, size = 3.5, color = "grey30") +
+  scale_fill_gradient(low = "#3498db", high = "#c0392b") +
+  coord_flip() +
+  labs(
+    title    = "Contribution au risque de pré-fragilité",
+    subtitle = "Population globale (20-65 ans) | % normalisé des valeurs SHAP",
+    x = NULL,
+    y = "Part du risque (%)"
+  ) +
+  ylim(0, max(shap_pct$Pct) * 1.18) +
+  theme_clean
+
+print(p_shap_pct)
+
+cat("\n=== TOP 13 — Pré-fragilité (%) ===\n")
+print(shap_pct[, c("Label", "Pct")])
+
+
+```
+
+
+
+
+# Analyse du modèle XGBoost : Robuste vs Pré-fragile selon le sexe et l’âge  + évaluation du modèle
+
+```{r}
+
+run_shap_pct <- function(data_subset, group_name, features, subtitle_text) {
+
+  X <- as.matrix(data_subset[, features])
+  y <- data_subset$y
+
+  set.seed(42)
+  idx    <- createDataPartition(y, p = 0.8, list = FALSE)
+  dtrain <- xgb.DMatrix(X[idx, ],  label = y[idx])
+  dtest  <- xgb.DMatrix(X[-idx, ], label = y[-idx])
+
+  params <- list(
+    booster          = "gbtree",
+    objective        = "binary:logistic",
+    eval_metric      = "auc",
+    eta              = 0.05,
+    max_depth        = 4,
+    subsample        = 0.8,
+    colsample_bytree = 0.8,
+    min_child_weight = 5,
+    scale_pos_weight = sum(y[idx] == 0) / max(sum(y[idx] == 1), 1)
+  )
+
+  mod <- xgb.train(
+    params                = params,
+    data                  = dtrain,
+    nrounds               = 500,
+    watchlist             = list(test = dtest),
+    early_stopping_rounds = 30,
+    verbose               = 0
+  )
+
+  # Calcul des métriques de performance
+  probs <- predict(mod, dtest)
+  preds <- ifelse(probs > 0.5, 1L, 0L)
+  y_te  <- y[-idx]
+
+  acc  <- mean(preds == y_te)
+  sens <- sum(preds == 1 & y_te == 1) / max(sum(y_te == 1), 1)
+  spec <- sum(preds == 0 & y_te == 0) / max(sum(y_te == 0), 1)
+  prec <- sum(preds == 1 & y_te == 1) / max(sum(preds == 1), 1)
+  f1   <- if ((prec + sens) > 0) 2 * (prec * sens) / (prec + sens) else 0
+
+  cat(sprintf("\n[%s] Accuracy: %.3f | Sensibilité: %.3f | Spécificité: %.3f | F1-score: %.3f\n",
+              group_name, acc, sens, spec, f1))
+
+  # Calcul SHAP
+  shap_mat <- predict(mod, X, predcontrib = TRUE)
+  shap_viz <- shap_mat[, -ncol(shap_mat)]
+
+  # Normalisation en %
+  shap_pct <- data.frame(
+    Variable  = colnames(shap_viz),
+    SHAP_mean = colMeans(abs(shap_viz))
+  ) %>%
+    arrange(desc(SHAP_mean)) %>%
+    head(12) %>%
+    mutate(
+      Pct   = SHAP_mean / sum(SHAP_mean) * 100,
+      Label = ifelse(Variable %in% names(labels_deficits),
+                     labels_deficits[Variable], Variable),
+      Label = factor(Label, levels = rev(Label))
+    )
+
+  # Graphique
+  p <- ggplot(shap_pct, aes(x = Label, y = Pct, fill = Pct)) +
+    geom_col(width = 0.7, show.legend = FALSE, alpha = 0.9) +
+    geom_text(aes(label = sprintf("%.1f%%", Pct)),
+              hjust = -0.15, size = 3.5, color = "grey30") +
+    scale_fill_gradient(low = "#3498db", high = "#c0392b") +
+    coord_flip() +
+    labs(
+      title    = paste("Contribution au risque de pré-fragilité —", group_name),
+      subtitle = subtitle_text,
+      x = NULL,
+      y = "Part du risque (%)"
+    ) +
+    ylim(0, max(shap_pct$Pct) * 1.18) +
+    theme_clean
+
+  print(p)
+
+  cat(sprintf("\n=== TOP 12 — %s ===\n", group_name))
+  print(shap_pct[, c("Label", "Pct")])
+
+  return(invisible(shap_pct))
+}
+
+# ── PAR SEXE ──────────────────────────────────────────────────
+features_no_sex <- setdiff(features_xgb, "Sexe_enc")
+
+run_shap_pct(
+  data_subset   = df_binary %>% filter(Sexe == "Homme"),
+  group_name    = "Hommes",
+  features      = features_no_sex,
+  subtitle_text = "Hommes (20-65 ans) | % normalisé des valeurs SHAP"
+)
+
+run_shap_pct(
+  data_subset   = df_binary %>% filter(Sexe == "Femme"),
+  group_name    = "Femmes",
+  features      = features_no_sex,
+  subtitle_text = "Femmes (20-65 ans) | % normalisé des valeurs SHAP"
+)
+
+# ── PAR TRANCHE D'ÂGE ─────────────────────────────────────────
+features_no_age <- setdiff(features_xgb, "RIDAGEYR")
+
+run_shap_pct(
+  data_subset   = df_binary %>% filter(RIDAGEYR >= 20 & RIDAGEYR <= 29),
+  group_name    = "20-29 ans",
+  features      = features_no_age,
+  subtitle_text = "Tranche 20-29 ans | % normalisé des valeurs SHAP"
+)
+
+run_shap_pct(
+  data_subset   = df_binary %>% filter(RIDAGEYR >= 30 & RIDAGEYR <= 49),
+  group_name    = "30-49 ans",
+  features      = features_no_age,
+  subtitle_text = "Tranche 30-49 ans | % normalisé des valeurs SHAP"
+)
+
+run_shap_pct(
+  data_subset   = df_binary %>% filter(RIDAGEYR >= 50 & RIDAGEYR <= 65),
+  group_name    = "50-65 ans",
+  features      = features_no_age,
+  subtitle_text = "Tranche 50-65 ans | % normalisé des valeurs SHAP"
+)
+
+```
+
+
+
+# Analyse du modèle XGBoost : Pré-fragile vs Fragile selon le sexe et l’âge + évaluation du modèle
+
+
+
+```{r}
+
+# ── Sous-ensemble Pré-fragile + Fragile ───────────────────
+df_binary2 <- df %>%
+  filter(Cat_Fragilite %in% c("Pré-fragile", "Fragile")) %>%
+  mutate(
+    y = ifelse(Cat_Fragilite == "Fragile", 1L, 0L),
+    Sexe_enc = ifelse(Sexe == "Femme", 1L, 0L),
+    Education_enc = case_when(
+      Education == "< 9e année"           ~ 0L,
+      Education == "9-11e année"          ~ 1L,
+      Education == "Lycée"                ~ 2L,
+      Education == "Université partielle" ~ 3L,
+      Education == "Diplômé université"   ~ 4L,
+      TRUE ~ 2L
+    ),
+    Cat_Revenu_enc = case_when(
+      Cat_Revenu == "Pauvreté (<1x)" ~ 0L,
+      Cat_Revenu == "Bas (1-2x)"     ~ 1L,
+      Cat_Revenu == "Moyen (2-4x)"   ~ 2L,
+      Cat_Revenu == "Aisé (>4x)"     ~ 3L,
+      TRUE ~ 2L
+    )
+  )
+
+cat("Pré-fragile :", sum(df_binary2$y == 0),
+    "| Fragile :", sum(df_binary2$y == 1), "\n\n")
+
+# ──  Variables retenues  ──────────
+features_xgb2 <- setdiff(
+  c(d_cols, "RIDAGEYR", "Revenu_ratio", "Taille_cm",
+    "Minutes_Assis", "Sommeil_WE",
+    "Sexe_enc", "Education_enc", "Cat_Revenu_enc"),
+  "D_PoidsSurDeclare"
+)
+
+# ── Fonction SHAP normalisé en % (réutilisable par sous-groupe) ──
+run_shap_pct2 <- function(data_subset, group_name, features, subtitle_text) {
+
+  X <- as.matrix(data_subset[, features])
+  y <- data_subset$y
+
+  set.seed(42)
+  idx    <- createDataPartition(y, p = 0.8, list = FALSE)
+  dtrain <- xgb.DMatrix(X[idx, ],  label = y[idx])
+  dtest  <- xgb.DMatrix(X[-idx, ], label = y[-idx])
+
+  params <- list(
+    booster          = "gbtree",
+    objective        = "binary:logistic",
+    eval_metric      = "auc",
+    eta              = 0.05,
+    max_depth        = 4,
+    subsample        = 0.8,
+    colsample_bytree = 0.8,
+    min_child_weight = 5,
+    scale_pos_weight = sum(y[idx] == 0) / max(sum(y[idx] == 1), 1)
+  )
+
+  mod <- xgb.train(
+    params                = params,
+    data                  = dtrain,
+    nrounds               = 500,
+    watchlist             = list(test = dtest),
+    early_stopping_rounds = 30,
+    verbose               = 0
+  )
+
+  # Calcul des métriques de performance
+  probs <- predict(mod, dtest)
+  preds <- ifelse(probs > 0.5, 1L, 0L)
+  y_te  <- y[-idx]
+
+  acc  <- mean(preds == y_te)
+  sens <- sum(preds == 1 & y_te == 1) / max(sum(y_te == 1), 1)
+  spec <- sum(preds == 0 & y_te == 0) / max(sum(y_te == 0), 1)
+  prec <- sum(preds == 1 & y_te == 1) / max(sum(preds == 1), 1)
+  f1   <- if ((prec + sens) > 0) 2 * (prec * sens) / (prec + sens) else 0
+
+  cat(sprintf("\n[%s] Accuracy: %.3f | Sensibilité: %.3f | Spécificité: %.3f | F1-score: %.3f\n",
+              group_name, acc, sens, spec, f1))
+
+  # Calcul des valeurs SHAP sur l'ensemble des données
+  shap_mat <- predict(mod, X, predcontrib = TRUE)
+  shap_viz <- shap_mat[, -ncol(shap_mat)]  # suppression de la colonne BIAS
+
+  # Normalisation en pourcentage
+  shap_pct <- data.frame(
+    Variable  = colnames(shap_viz),
+    SHAP_mean = colMeans(abs(shap_viz))
+  ) %>%
+    arrange(desc(SHAP_mean)) %>%
+    head(12) %>%
+    mutate(
+      Pct   = SHAP_mean / sum(SHAP_mean) * 100,
+      Label = ifelse(Variable %in% names(labels_deficits),
+                     labels_deficits[Variable], Variable),
+      Label = factor(Label, levels = rev(Label))
+    )
+
+  # Graphique SHAP normalisé en %
+  p <- ggplot(shap_pct, aes(x = Label, y = Pct, fill = Pct)) +
+    geom_col(width = 0.7, show.legend = FALSE, alpha = 0.9) +
+    geom_text(aes(label = sprintf("%.1f%%", Pct)),
+              hjust = -0.15, size = 3.5, color = "grey30") +
+    scale_fill_gradient(low = "#f39c12", high = "#e74c3c") +
+    coord_flip() +
+    labs(
+      title    = paste("Contribution au risque de fragilité —", group_name),
+      subtitle = subtitle_text,
+      x = NULL,
+      y = "Part du risque (%)"
+    ) +
+    ylim(0, max(shap_pct$Pct) * 1.18) +
+    theme_clean
+
+  print(p)
+
+  cat(sprintf("\n=== TOP 12 — %s ===\n", group_name))
+  print(shap_pct[, c("Label", "Pct")])
+
+  return(invisible(shap_pct))
+}
+
+# ── Population globale ────────────────────────────────────
+run_shap_pct2(
+  data_subset   = df_binary2,
+  group_name    = "Population globale",
+  features      = features_xgb2,
+  subtitle_text = "Population globale (20-65 ans) | % normalisé des valeurs SHAP"
+)
+
+# ── Par sexe ──────────────────────────────────────────────
+# Sexe_enc retiré : inutile dans un groupe homogène
+features_no_sex2 <- setdiff(features_xgb2, "Sexe_enc")
+
+run_shap_pct2(
+  data_subset   = df_binary2 %>% filter(Sexe == "Homme"),
+  group_name    = "Hommes",
+  features      = features_no_sex2,
+  subtitle_text = "Hommes (20-65 ans) | % normalisé des valeurs SHAP"
+)
+
+run_shap_pct2(
+  data_subset   = df_binary2 %>% filter(Sexe == "Femme"),
+  group_name    = "Femmes",
+  features      = features_no_sex2,
+  subtitle_text = "Femmes (20-65 ans) | % normalisé des valeurs SHAP"
+)
+
+# ── Par tranche d'âge ─────────────────────────────────────
+# RIDAGEYR retiré : variation trop faible au sein de chaque tranche
+features_no_age2 <- setdiff(features_xgb2, "RIDAGEYR")
+
+run_shap_pct2(
+  data_subset   = df_binary2 %>% filter(RIDAGEYR >= 20 & RIDAGEYR <= 29),
+  group_name    = "20-29 ans",
+  features      = features_no_age2,
+  subtitle_text = "Tranche 20-29 ans | % normalisé des valeurs SHAP"
+)
+
+run_shap_pct2(
+  data_subset   = df_binary2 %>% filter(RIDAGEYR >= 30 & RIDAGEYR <= 49),
+  group_name    = "30-49 ans",
+  features      = features_no_age2,
+  subtitle_text = "Tranche 30-49 ans | % normalisé des valeurs SHAP"
+)
+
+run_shap_pct2(
+  data_subset   = df_binary2 %>% filter(RIDAGEYR >= 50 & RIDAGEYR <= 65),
+  group_name    = "50-65 ans",
+  features      = features_no_age2,
+  subtitle_text = "Tranche 50-65 ans | % normalisé des valeurs SHAP"
+)
+```
+
+
+
+
+
+
+
+
+
+
+
+---
+
+*Projet TEMPORORME | Pipeline Exhaustif 347 Variables | NHANES 2021-2023 | Cohorte 20-65 ans*
